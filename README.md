@@ -47,6 +47,17 @@ So we fused everything into one kernel.
 
 3.4x faster prefill, 1.55x faster decode, 3.8x faster than PyTorch. Same hardware, same model, same weights.
 
+### Consumer Blackwell (RTX 5080, sm_120a)
+
+Port to consumer Blackwell with two separate pieces of work:
+
+| Stage | Result | Notes |
+|-------|:------:|-------|
+| **Decode megakernel** | **440 tok/s** | A7 correctness PASS via `cudaLaunchCooperativeKernel` + `__launch_bounds__(512,1)` ([details](https://github.com/dknos/luce-megakernel/commit/2713e4e)) |
+| **Prefill (pp302)** | **1.85x speedup** sustained | 87ms → 47ms, ATen/CUTLASS bypasses the sm_120a cuBLAS→magma trap ([PR #1](https://github.com/dknos/luce-megakernel/pull/1)) |
+
+**The cuBLAS trap on sm_120a:** On consumer Blackwell with CUDA 12.8, `cublasGemmEx` and `cublasLtMatmul` silently dispatch bf16 GEMM to `magma_sgemmEx_kernel` — a CUDA-core path ~10x slower than tensor-core kernels. `CUBLAS_GEMM_DEFAULT_TENSOR_OP`, `CUBLAS_COMPUTE_32F_FAST_16BF`, and cuBLASLt heuristic dispatch all fall back to magma. The fix is to call `at::mm_out` directly from C++ — torch ships CUTLASS tensor-core kernels (`cutlass_80_tensorop_bf16_s16816gemm_*`) inside libtorch, and since `torch_bindings.cpp` already links libtorch there are zero new dependencies. GEMM share of prefill drops from 23ms to 3.6ms at S=302.
+
 ### Energy Efficiency (DVFS Power Sweep)
 
 | Power Limit | Clock | Draw | tok/s | tok/J | vs Stock |
