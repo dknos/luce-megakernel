@@ -41,6 +41,7 @@ extern "C" void launch_decode(
     unsigned int *barrier_counter, unsigned int *barrier_generation,
     float *block_max_vals, int *block_max_idxs,
     unsigned int *lm_sync_counter,
+    float *g_layer_debug,
     int position, int max_seq_len, cudaStream_t stream);
 
 void decode(
@@ -55,8 +56,12 @@ void decode(
     torch::Tensor alpha_scratch, torch::Tensor normalized,
     torch::Tensor barrier_counter, torch::Tensor barrier_generation,
     torch::Tensor block_max_vals, torch::Tensor block_max_idxs,
-    torch::Tensor lm_sync_counter, int64_t position, int64_t max_seq_len)
+    torch::Tensor lm_sync_counter,
+    c10::optional<torch::Tensor> layer_debug,
+    int64_t position, int64_t max_seq_len)
 {
+    float *layer_debug_ptr = layer_debug.has_value()
+        ? (float*)layer_debug.value().data_ptr() : nullptr;
     launch_decode(
         (int)input_token_id, (int*)output_token.data_ptr(),
         embed_weight.data_ptr(),
@@ -71,6 +76,7 @@ void decode(
         (unsigned int*)barrier_counter.data_ptr(), (unsigned int*)barrier_generation.data_ptr(),
         (float*)block_max_vals.data_ptr(), (int*)block_max_idxs.data_ptr(),
         (unsigned int*)lm_sync_counter.data_ptr(),
+        layer_debug_ptr,
         (int)position, (int)max_seq_len,
         c10::cuda::getCurrentCUDAStream().stream());
 }
@@ -130,6 +136,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "Tensor alpha_scratch, Tensor normalized, "
             "Tensor barrier_counter, Tensor barrier_generation, "
             "Tensor block_max_vals, Tensor block_max_idxs, Tensor lm_sync_counter, "
+            "Tensor? layer_debug, "
             "int position, int max_seq_len) -> ()");
     ops.impl("decode", torch::kCUDA, &decode);
 

@@ -188,6 +188,7 @@ class Decoder:
         self._block_max_idxs = torch.empty(1024, **i32)
         self._lm_sync_counter = torch.zeros(1, **u32)
         self._out_token = torch.empty(1, **i32)
+        self.layer_debug = None  # set to a (NUM_LAYERS, HIDDEN_SIZE) f32 tensor to capture per-layer hidden_buffer
 
     def step(self, token_id: int) -> int:
         """Decode one token. Returns next token id."""
@@ -204,6 +205,7 @@ class Decoder:
             self._barrier_counter, self._barrier_generation,
             self._block_max_vals, self._block_max_idxs,
             self._lm_sync_counter,
+            self.layer_debug,
             self._position, MAX_SEQ_LEN,
         )
         self._position += 1
