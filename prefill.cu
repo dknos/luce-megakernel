@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <ATen/ATen.h>
 
 constexpr int HIDDEN = 1024;
 constexpr int INTER = 3584;
@@ -317,15 +318,19 @@ __global__ void pf_lm_reduce(const float *bmv, const int *bmi, int *out, int nb)
     if(tid==0)*out=si[0];
 }
 
-// ===== cuBLAS bf16 GEMM =====
-static void cublas_bf16_gemm(cublasHandle_t h,
+// ===== bf16 GEMM via ATen (torch's CUTLASS path) =====
+// sm_120a: cuBLAS 12.8 dispatches bf16 GEMM to magma_sgemmEx (CUDA cores, ~10x slow).
+// cuBLASLt has the same shortcoming on consumer Blackwell for these shapes.
+// torch.matmul uses CUTLASS kernels shipped inside libtorch (cutlass_80_tensorop_bf16_*).
+// Layout: A[S,K] row-major, weights B[N,K] row-major → C[S,N] = A @ B^T.
+static void cublas_bf16_gemm(cublasHandle_t /*unused*/,
     const __nv_bfloat16 *A, const __nv_bfloat16 *B, __nv_bfloat16 *C,
-    int S, int N, int K) {
-    float alpha = 1.0f, beta_val = 0.0f;
-    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, S, K,
-        &alpha, B, CUDA_R_16BF, K, A, CUDA_R_16BF, K,
-        &beta_val, C, CUDA_R_16BF, N,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    int S, int N, int K, cudaStream_t /*stream — uses current ATen stream*/) {
+    auto opts = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+    auto At = at::from_blob((void*)A, {S, K}, opts);
+    auto Bt = at::from_blob((void*)B, {N, K}, opts);
+    auto Ct = at::from_blob((void*)C, {S, N}, opts);
+    at::mm_out(Ct, At, Bt.t());
 }
 
 // ===== Main orchestrator =====
@@ -345,7 +350,7 @@ extern "C" void launch_prefill_bf16(
     float *lm_bmv, int *lm_bmi,
     cudaStream_t stream)
 {
-    static cublasHandle_t cublas = nullptr;
+    static cublasHandle_t cublas = nullptr;  // kept for ABI; ATen used below
     if (!cublas) cublasCreate(&cublas);
     cublasSetStream(cublas, stream);
 
@@ -386,8 +391,8 @@ extern "C" void launch_prefill_bf16(
             const __nv_bfloat16 *down_w=(const __nv_bfloat16*)lw.ptrs[13];
 
             // cuBLAS projections — direct bf16, no conversion!
-            cublas_bf16_gemm(cublas, normalized, qkv_w, proj_buf, S, DN_CONV_CH, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, z_w, proj_buf2, S, DN_V_SIZE, HIDDEN);
+            cublas_bf16_gemm(cublas, normalized, qkv_w, proj_buf, S, DN_CONV_CH, HIDDEN, stream);
+            cublas_bf16_gemm(cublas, normalized, z_w, proj_buf2, S, DN_V_SIZE, HIDDEN, stream);
             pf_bf16_matvec<<<S*DN_HEADS, 32, 0, stream>>>(normalized, beta_w, beta_buf, S, HIDDEN, DN_HEADS);
             pf_bf16_matvec<<<S*DN_HEADS, 32, 0, stream>>>(normalized, alpha_w, alpha_buf, S, HIDDEN, DN_HEADS);
 
@@ -400,16 +405,16 @@ extern "C" void launch_prefill_bf16(
                 dn_out_buf, S);
 
             // Out projection + residual
-            cublas_bf16_gemm(cublas, dn_out_buf, out_w, proj_buf, S, HIDDEN, DN_V_SIZE);
+            cublas_bf16_gemm(cublas, dn_out_buf, out_w, proj_buf, S, HIDDEN, DN_V_SIZE, stream);
             pf_add_residual_bf16<<<bk, 256, 0, stream>>>(proj_buf, residual, hidden, S*HIDDEN);
 
             // MLP
             pf_rmsnorm<<<S, 512, 0, stream>>>(hidden, post_norm, normalized, residual, S, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, gate_w, proj_buf, S, INTER, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, up_w, proj_buf2, S, INTER, HIDDEN);
+            cublas_bf16_gemm(cublas, normalized, gate_w, proj_buf, S, INTER, HIDDEN, stream);
+            cublas_bf16_gemm(cublas, normalized, up_w, proj_buf2, S, INTER, HIDDEN, stream);
             int mlp_bk = (S*INTER+255)/256;
             pf_silu_mul_bf16<<<mlp_bk, 256, 0, stream>>>(proj_buf, proj_buf2, mlp_buf, S*INTER);
-            cublas_bf16_gemm(cublas, mlp_buf, down_w, proj_buf, S, HIDDEN, INTER);
+            cublas_bf16_gemm(cublas, mlp_buf, down_w, proj_buf, S, HIDDEN, INTER, stream);
             pf_add_residual_bf16<<<bk, 256, 0, stream>>>(proj_buf, residual, hidden, S*HIDDEN);
 
             dn_idx++;
@@ -426,9 +431,9 @@ extern "C" void launch_prefill_bf16(
             const __nv_bfloat16 *up_w=(const __nv_bfloat16*)lw.ptrs[9];
             const __nv_bfloat16 *down_w=(const __nv_bfloat16*)lw.ptrs[10];
 
-            cublas_bf16_gemm(cublas, normalized, q_w, proj_buf, S, FA_QPROJ_SIZE, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, k_w, proj_buf2, S, FA_KV_SIZE, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, v_w, attn_buf, S, FA_KV_SIZE, HIDDEN);
+            cublas_bf16_gemm(cublas, normalized, q_w, proj_buf, S, FA_QPROJ_SIZE, HIDDEN, stream);
+            cublas_bf16_gemm(cublas, normalized, k_w, proj_buf2, S, FA_KV_SIZE, HIDDEN, stream);
+            cublas_bf16_gemm(cublas, normalized, v_w, attn_buf, S, FA_KV_SIZE, HIDDEN, stream);
 
             int total_heads = S*(FA_Q_HEADS+FA_KV_HEADS);
             pf_qk_norm_rope<<<(total_heads+15)/16, 512, 0, stream>>>(
@@ -438,16 +443,16 @@ extern "C" void launch_prefill_bf16(
             pf_causal_attn<<<(S*FA_Q_HEADS+15)/16, 512, 0, stream>>>(
                 proj_buf, proj_buf2, attn_buf, dn_out_buf, S);
 
-            cublas_bf16_gemm(cublas, dn_out_buf, o_w, proj_buf, S, HIDDEN, FA_Q_SIZE);
+            cublas_bf16_gemm(cublas, dn_out_buf, o_w, proj_buf, S, HIDDEN, FA_Q_SIZE, stream);
             pf_add_residual_bf16<<<bk, 256, 0, stream>>>(proj_buf, residual, hidden, S*HIDDEN);
 
             // MLP
             pf_rmsnorm<<<S, 512, 0, stream>>>(hidden, post_norm, normalized, residual, S, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, gate_w, proj_buf, S, INTER, HIDDEN);
-            cublas_bf16_gemm(cublas, normalized, up_w, proj_buf2, S, INTER, HIDDEN);
+            cublas_bf16_gemm(cublas, normalized, gate_w, proj_buf, S, INTER, HIDDEN, stream);
+            cublas_bf16_gemm(cublas, normalized, up_w, proj_buf2, S, INTER, HIDDEN, stream);
             int mlp_bk = (S*INTER+255)/256;
             pf_silu_mul_bf16<<<mlp_bk, 256, 0, stream>>>(proj_buf, proj_buf2, mlp_buf, S*INTER);
-            cublas_bf16_gemm(cublas, mlp_buf, down_w, proj_buf, S, HIDDEN, INTER);
+            cublas_bf16_gemm(cublas, mlp_buf, down_w, proj_buf, S, HIDDEN, INTER, stream);
             pf_add_residual_bf16<<<bk, 256, 0, stream>>>(proj_buf, residual, hidden, S*HIDDEN);
 
             fa_idx++;
